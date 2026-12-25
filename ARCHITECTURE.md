@@ -130,6 +130,25 @@
    structured copy as well, about twice the size. List rows carry what tells
    their entries apart and how much each is used, so a question takes one
    call (0.1.x needed one call per category to count its transactions).
+17. **A batch is the single calls, checked first and logged.** `batch.py` has
+   no rules of its own for transactions. It checks an operation by running
+   `Transactions.create` or `update` against a Native that raises where
+   `invoke` would start, so what a batch accepts is what the single tools
+   accept; both do all their parsing and lookups before that point, and must
+   keep doing so. Each operation is logged before and after it is written.
+   One that began and has no outcome is in doubt (see 14) and is never sent
+   again by itself. Only a refusal because of MoneyWiz's unsaved changes is
+   known to have written nothing; any other failure of a write counts as in
+   doubt.
+18. **Lists are read with direct messages.** Frida's ObjC bridge wraps every
+   value and looks its methods up again, about 0.3 ms per field and 16 ms per
+   transaction, with MoneyWiz's main queue held meanwhile. `serializeAll`
+   sends `objc_msgSend` itself and asks once per query what cannot change
+   within one main-queue turn: what a key is on an entity, a value's kind by
+   its class, a relationship several fields follow, and what is read of a
+   related object many rows share. Anything unusual (computed getters, other
+   value classes) goes through `readPath` and `toJS`, which stay the
+   reference: both give the same rows, about 1 ms each.
 
 ## Layers
 
@@ -139,6 +158,7 @@
 | `native.py` | One Frida session per process, lazy attach, re-attach on the next call after an app restart (a call is sent once), writes (`invoke`) and questions (`ask`), typed-argument helpers, `$date`/`$dec`/`$int` decoding, signature lookup. |
 | `values.py` | Amount, date and output formatting shared by all domains. |
 | `accounts.py`, `transactions.py`, `catalog.py`, `settings.py`, `investments.py`, `portfolio.py`, `scheduled.py`, `budgets.py`, `reports.py` | Business rules per domain: which selector, in which order, with which guards. |
+| `batch.py` | Many transactions in one call: check all, back up, write in order, log each, go on after an interruption. |
 | `lifecycle.py` | A MoneyWiz the server launched: kept out of the Dock, handed to the user when seen in use, quit when idle or when the last server exits; the lease shared by several servers. |
 | `server.py` | MCP tool surface, argument descriptions, read/write annotations, compact JSON results, list rows. |
 
@@ -234,7 +254,8 @@ nothing about Frida. Adding a domain means adding one Python module.
 ## Testing
 
 * Offline tests cover parsing, formatting and the row → tool-output mapping on
-  rows shaped like the agent's.
+  rows shaped like the agent's, and batches against a small in-memory ledger
+  that refuses, or loses the connection, at a chosen write.
 * `tests/test_live.py` runs full lifecycles against the real app and asserts
   that the ledger's object counts end where they started. It is opt-in
   (`MONEYWIZ_LIVE_TESTS=1`).

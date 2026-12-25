@@ -10,12 +10,14 @@ import json
 import os
 import struct
 import zlib
+from calendar import monthrange
 from decimal import Decimal
 
 import pytest
 
 from moneywiz_mcp.accounts import Accounts
 from moneywiz_mcp.backups import Backups
+from moneywiz_mcp.batch import Batches
 from moneywiz_mcp.budgets import Budgets
 from moneywiz_mcp.catalog import Catalog
 from moneywiz_mcp.investments import Investments
@@ -25,12 +27,18 @@ from moneywiz_mcp.reports import KINDS as REPORT_KINDS, Reports
 from moneywiz_mcp.scheduled import Scheduled
 from moneywiz_mcp.settings import Settings
 from moneywiz_mcp.transactions import CREATE_EXPENSE, Transactions
-from moneywiz_mcp.values import parse_when
+from moneywiz_mcp.values import parse_when, today
 
 SANDBOX = "MCP-TEST-"
 
 pytestmark = pytest.mark.skipif(os.environ.get("MONEYWIZ_LIVE_TESTS") != "1",
                                 reason="set MONEYWIZ_LIVE_TESTS=1 to run write tests against the real ledger")
+
+
+def this_month(day: int) -> str:
+    """A day of the current month (-1: its last), for what budgets report of their current period."""
+    now = today()
+    return now.replace(day=day if day > 0 else monthrange(now.year, now.month)[1]).isoformat()
 
 
 def drop_scheduled(native: Native):
@@ -619,14 +627,14 @@ def test_budget_lifecycle(live):
     category = catalog.create_category(SANDBOX + "FOOD", "expense")
     try:
         food = budgets.create(name=SANDBOX + "FOOD", amount_="100", categories=[category["id"]], accounts=[account["id"]],
-                              start_date="2026-11-01")
+                              start_date=this_month(1))
         assert food["kind"] == "expense" and food["repeat"] == {"every": 1, "unit": "month"}
         assert food["current_period"]["budgeted"] == "100" and food["current_period"]["spent"] == "0"
         assert food["accounts"] == [account["name"]] and food["categories"] == [category["path"]]
-        transactions.create(account=account["id"], kind="expense", amount_="30", date_="2026-11-10",
+        transactions.create(account=account["id"], kind="expense", amount_="30", date_=this_month(10),
                             categories=category["id"], description=SANDBOX + "lunch")
         # Going over the limit raises MoneyWiz's budget warning; the server skips that alert.
-        transactions.create(account=account["id"], kind="expense", amount_="90", date_="2026-11-12",
+        transactions.create(account=account["id"], kind="expense", amount_="90", date_=this_month(12),
                             categories=category["id"], description=SANDBOX + "dinner")
         over = budgets.get(food["id"])["current_period"]
         assert over["spent"] == "120" and over["remaining"] == "-20"
@@ -640,8 +648,8 @@ def test_budget_lifecycle(live):
         assert renamed["current_period"]["budgeted"] == "150", "a rename keeps the amount"
 
         trip = budgets.create(name=SANDBOX + "TRIP", amount_="500", categories=[category["id"]], accounts=[account["id"]],
-                              repeat="none", start_date="2026-11-01", end_date="2026-11-30")
-        assert trip["repeats"] is False and trip["end_date"].startswith("2026-11-30T23:59:59")
+                              repeat="none", start_date=this_month(1), end_date=this_month(-1))
+        assert trip["repeats"] is False and trip["end_date"].startswith(this_month(-1) + "T23:59:59")
         assert trip["current_period"]["spent"] == "120"
 
         group = budgets.create_group(name=SANDBOX + "BGROUP", budget_ids=[food["id"]])
@@ -651,7 +659,7 @@ def test_budget_lifecycle(live):
         assert "group_id" not in budgets.update(trip["id"], group="")
         assert budgets.update(trip["id"], group=group["id"])["group_id"] == group["group_id"]
 
-        moved = budgets.transfer(from_budget=trip["id"], to_budget=food["id"], amount_="20", date_="2026-11-15",
+        moved = budgets.transfer(from_budget=trip["id"], to_budget=food["id"], amount_="20", date_=this_month(15),
                                  description=SANDBOX + "move")
         assert moved["from"]["current_period"]["available"] == "480"
         assert moved["to"]["current_period"]["available"] == "170"
@@ -769,10 +777,10 @@ def test_budget_transfers_edits_order_and_warnings(live):
     category = catalog.create_category(SANDBOX + "BUDCAT", "expense")
     try:
         first = budgets.create(name=SANDBOX + "ONE", amount_="100", categories=[category["id"]], accounts=[account["id"]],
-                               start_date="2026-11-01")
+                               start_date=this_month(1))
         second = budgets.create(name=SANDBOX + "TWO", amount_="100", categories=[category["id"]], accounts=[account["id"]],
-                                start_date="2026-11-01")
-        moved = budgets.transfer(from_budget=first["id"], to_budget=second["id"], amount_="10", date_="2026-11-15",
+                                start_date=this_month(1))
+        moved = budgets.transfer(from_budget=first["id"], to_budget=second["id"], amount_="10", date_=this_month(15),
                                  description=SANDBOX + "bt")
         edited = transactions.update(moved["transfer_id"], amount="15", memo="m")
         assert edited["kind"] == "budget_transfer" and edited["amount"] == "15" and edited["from_budget_id"] == first["id"]
@@ -788,7 +796,7 @@ def test_budget_transfers_edits_order_and_warnings(live):
         from moneywiz_mcp import server
         try:
             result = json.loads(server.moneywiz_create_transaction(account=account["id"], kind="expense", amount="150",
-                                                                   date="2026-11-16", categories=category["id"],
+                                                                   date=this_month(16), categories=category["id"],
                                                                    description=SANDBOX + "big").text)
         finally:
             server.native.close()
@@ -1107,6 +1115,57 @@ def test_bulk_status_and_delete(live):
         assert native.status()["context"]["pending"] == 0
     finally:
         _drop(live, one, two)
+
+
+def test_a_batch_of_creates_changes_and_deletions(live, tmp_path):
+    accounts, transactions, native = live["accounts"], live["transactions"], live["native"]
+    one = accounts.create(group_id=live["group"], name=SANDBOX + "BATCH1", kind="cash", currency="CNY", opening_balance="1000")
+    two = accounts.create(group_id=live["group"], name=SANDBOX + "BATCH2", kind="cash", currency="CNY", opening_balance="0")
+    food = live["catalog"].create_category(SANDBOX + "BATCHCAT", "expense")
+    batches = Batches(native, folder=tmp_path / "batches")
+    try:
+        old = [transactions.create(account=one["id"], kind="expense", amount_="5", date_="2026-11-14",
+                                   description=SANDBOX + f"old{k}")["id"] for k in range(3)]
+        count = native.count("Transaction")
+        ops = [{"op": "create", "account": one["name"], "kind": "expense", "amount": "20.50", "date": "2026-11-15",
+                "description": SANDBOX + "meal", "key": "meal", "categories": food["path"], "tags": [SANDBOX + "BATCHTAG"],
+                "payee": SANDBOX + "BATCHPAYEE", "status": "pending"},
+               {"op": "create", "account": one["name"], "kind": "refund", "amount": "0.50", "date": "2026-11-16",
+                "refund_of": "meal", "description": SANDBOX + "back"},
+               {"op": "create", "account": one["name"], "kind": "transfer", "amount": "100", "date": "2026-11-16",
+                "transfer_to": two["name"], "description": SANDBOX + "moved"},
+               {"op": "update", "id": old[0], "amount": "6", "memo": "changed", "status": "reconciled"},
+               {"op": "delete", "id": old[1]}, {"op": "delete", "id": old[2]}]
+        planned = batches.apply(ops, dry_run=True)
+        assert (planned["create"], planned["update"], planned["delete"]) == (3, 1, 2)
+        assert planned["new_payees"] == [SANDBOX + "BATCHPAYEE"] and planned["new_tags"] == [SANDBOX + "BATCHTAG"]
+        with pytest.raises(MoneyWizError, match="Nothing was written: 1 of 7"):
+            batches.apply([*ops, {"op": "delete", "id": "no-such-transaction"}], backup=False)
+        assert native.count("Transaction") == count
+
+        out = batches.apply(ops, backup=False)
+        assert out["complete"] is True and "problems" not in out
+        meal, back, moved = (transactions.get(x["id"]) for x in out["results"][:3])
+        assert (meal["amount"], meal["status"], meal["payee"], meal["tags"]) == \
+            ("-20.5", "pending", SANDBOX + "BATCHPAYEE", [SANDBOX + "BATCHTAG"])
+        assert meal["categories"] == [{"id": food["id"], "name": food["name"], "amount": "-20.5"}]
+        assert back["refund_of_ids"] == [meal["id"]] and moved["other_leg_id"] == out["results"][2]["other_leg_id"]
+        changed = transactions.get(old[0])
+        assert (changed["amount"], changed["memo"], changed["reconciled"]) == ("-6", "changed", True)
+        assert native.count("Transaction") == count + 4 - 2
+        assert out["balances"] == [{"account": one["name"], "before": "985", "after": "874"},
+                                   {"account": two["name"], "before": "0", "after": "100"}]
+        assert batches.apply(ops, backup=False)["already_applied"] and native.count("Transaction") == count + 2
+
+        saved = transactions.export(str(tmp_path), account=one["id"])
+        rows = json.loads((tmp_path / "transactions.json").read_text())
+        assert saved["count"] == 4 and {r["id"] for r in rows} == {meal["id"], back["id"], moved["id"], old[0]}
+        assert native.status()["context"]["pending"] == 0
+    finally:
+        _drop(live, one, two)
+        for entity in ("Payee", "Tag", "Category"):
+            for row in native.query(entity, where=[["name", "begins", s(SANDBOX + "BATCH")]], fields=[])["items"]:
+                live["catalog"].delete(entity, row["gid"])
 
 
 def test_deleting_an_account_can_keep_its_transfers(live, tmp_path):

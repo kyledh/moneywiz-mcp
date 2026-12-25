@@ -322,6 +322,136 @@ function serialize(o, fields) {
   return out;
 }
 
+// serialize() for many objects, the way lists are read. A list asks for some
+// fifty fields of every row, and going through the ObjC bridge each time (which
+// wraps every value and looks its methods up again) took 16 ms a row. Here the
+// messages are sent directly, and what cannot change within one main-queue turn
+// is asked once: what a key is on an entity, the object behind a relationship
+// several fields go through, and what the fields say about a related object
+// many rows share (an account, a payee, a category). Whatever is out of the
+// ordinary goes to readPath() and toJS(), so the result is the same as theirs.
+const MSG_SEND = Module.getGlobalExportByName('objc_msgSend');
+const sendP = new NativeFunction(MSG_SEND, 'pointer', ['pointer', 'pointer']);
+const sendPP = new NativeFunction(MSG_SEND, 'pointer', ['pointer', 'pointer', 'pointer']);
+const sendI = new NativeFunction(MSG_SEND, 'int64', ['pointer', 'pointer']);
+const sendB = new NativeFunction(MSG_SEND, 'uint8', ['pointer', 'pointer']);
+const sendD = new NativeFunction(MSG_SEND, 'double', ['pointer', 'pointer']);
+const classOf = new NativeFunction(Module.getGlobalExportByName('object_getClass'), 'pointer', ['pointer']);
+const SEL = {};
+for (const name of ['entity', 'valueForKey:', 'UTF8String', 'objCType', 'longLongValue', 'doubleValue', 'boolValue', 'timeIntervalSince1970'])
+  SEL[name] = ObjC.selector(name);
+const INTEGER_TYPES = new Set(['c', 's', 'i', 'l', 'q'].map(c => c.charCodeAt(0)));
+const REAL_TYPES = new Set(['d', 'f'].map(c => c.charCodeAt(0)));
+
+function serializeAll(objects, fields) {
+  const plan = (fields || []).map(field => [field, field.split('.')]);
+  const classes = new Map(), entities = new Map(), shared = new Map(), strings = new Map();
+
+  function text(key) {
+    if (!strings.has(key)) strings.set(key, nsString(key).retain());
+    return strings.get(key).handle;
+  }
+
+  // What a value is, by its class: one look per class.
+  function kindOfValue(v) {
+    const id = classOf(v).toString();
+    let kind = classes.get(id);
+    if (kind === undefined) {
+      const o = new ObjC.Object(v);
+      kind = kindOf(o, C.NSManagedObject) ? 'object' : kindOf(o, C.NSString) ? 'string' : kindOf(o, C.NSDecimalNumber) ? 'other' :
+        kindOf(o, C.__NSCFBoolean) ? 'boolean' : kindOf(o, C.NSNumber) ? 'number' : kindOf(o, C.NSDate) ? 'date' :
+        kindOf(o, C.NSSet) ? 'set' : kindOf(o, C.NSOrderedSet) ? 'ordered' : 'other';
+      classes.set(id, kind);
+    }
+    return kind;
+  }
+
+  function plain(v) {
+    if (v.isNull()) return null;
+    switch (kindOfValue(v)) {
+      case 'string': { const chars = sendP(v, SEL.UTF8String); if (!chars.isNull()) return chars.readUtf8String(); break; }
+      case 'boolean': return sendB(v, SEL.boolValue) !== 0;
+      case 'date': return { $date: sendD(v, SEL.timeIntervalSince1970) };
+      case 'number': {
+        const type = sendP(v, SEL.objCType).readU8();
+        if (REAL_TYPES.has(type)) return sendD(v, SEL.doubleValue);
+        if (INTEGER_TYPES.has(type)) {
+          const number = sendI(v, SEL.longLongValue).toNumber();
+          if (Number.isSafeInteger(number)) return number;
+        }
+      }
+    }
+    return toJS(new ObjC.Object(v));
+  }
+
+  function entityOf(o) {
+    const handle = sendP(o, SEL.entity), id = handle.toString();
+    if (!entities.has(id)) entities.set(id, { entity: new ObjC.Object(handle), name: new ObjC.Object(handle).name().toString(), keys: new Map() });
+    return entities.get(id);
+  }
+
+  // 'property': the model has it. 'absent': this entity's objects do not answer
+  // to it either. 'other': readKey() decides.
+  function kindOfKey(o, entity, key) {
+    let kind = entity.keys.get(key);
+    if (kind === undefined) {
+      kind = !isNil(entity.entity.propertiesByName().objectForKey_(nsString(key))) ? 'property' :
+        /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !new ObjC.Object(o).respondsToSelector_(ObjC.selector(key)) ? 'absent' : 'other';
+      entity.keys.set(key, kind);
+    }
+    return kind;
+  }
+
+  // row: the relationships of this object already followed, by key.
+  function read(o, entity, parts, row) {
+    const key = parts[0], kind = kindOfKey(o, entity, key);
+    if (kind === 'absent') return undefined;
+    if (kind === 'other') return readPath(new ObjC.Object(o), parts);
+    if (parts.length === 1) return plain(sendPP(o, SEL['valueForKey:'], text(key)));
+    if (!row.has(key)) row.set(key, follow(sendPP(o, SEL['valueForKey:'], text(key))));
+    const held = row.get(key), rest = parts.slice(1);
+    if (held === null) return null;
+    if (held.many) return held.many.map(item => related(item, rest));
+    if (held.one) return related(held.one, rest);
+    return readPath(held.other, rest);
+  }
+
+  function follow(v) {
+    if (v.isNull()) return null;
+    const kind = kindOfValue(v);
+    if (kind === 'object') return { one: v };
+    const o = new ObjC.Object(v);
+    if (kind !== 'set' && kind !== 'ordered') return { other: o };
+    const array = kind === 'set' ? o.allObjects() : o.array(), many = [], n = Number(array.count());
+    for (let i = 0; i < n; i++) many.push(array.objectAtIndex_(i).handle);
+    return { many };
+  }
+
+  function related(o, parts) {
+    const id = o.toString();
+    let known = shared.get(id);
+    if (known === undefined) shared.set(id, known = { entity: entityOf(o), row: new Map(), values: new Map() });
+    const path = parts.join('.');
+    if (!known.values.has(path)) known.values.set(path, read(o, known.entity, parts, known.row));
+    return known.values.get(path);
+  }
+
+  try {
+    return objects.map(object => {
+      const o = object.handle, entity = entityOf(o), row = new Map();
+      const gid = kindOfKey(o, entity, 'GID') === 'property' ? plain(sendPP(o, SEL['valueForKey:'], text('GID'))) : null;
+      const out = { $ref: entity.name, gid };
+      for (const [field, parts] of plan) {
+        const v = read(o, entity, parts, row);
+        if (v !== undefined) out[field] = v;
+      }
+      return out;
+    });
+  } finally {
+    for (const string of strings.values()) string.release();
+  }
+}
+
 // ---------------------------------------------------------------- invocation
 
 function parseTypes(encoding) {
@@ -780,7 +910,7 @@ rpc.exports = {
     return onMain(() => {
       const e = env();
       const objects = fetchObjects(e, spec);
-      const out = { items: objects.map(o => serialize(o, spec.fields)) };
+      const out = { items: serializeAll(objects, spec.fields) };
       if (spec.count) out.total = count(e, spec);
       return out;
     });
@@ -847,7 +977,7 @@ rpc.exports = {
         for (const spec of specs) {
           if (spec.query) {
             const objects = fetchObjects(e, spec.query);
-            results.push({ items: objects.map(o => serialize(o, spec.query.fields)) });
+            results.push({ items: serializeAll(objects, spec.query.fields) });
           } else results.push({ value: quietly(spec, () => invokeOn(e, spec)) });
         }
       } catch (error) {
