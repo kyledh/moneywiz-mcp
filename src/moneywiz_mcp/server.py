@@ -19,6 +19,7 @@ from pydantic import Field
 
 from .accounts import Accounts, KINDS, brief
 from .backups import Backups
+from .batch import Batches
 from .investments import Investments
 from .lifecycle import Lifecycle
 from .catalog import Catalog
@@ -80,7 +81,7 @@ lifecycle = Lifecycle(native, idle_minutes=float(os.environ.get("MONEYWIZ_IDLE_M
 def budget_warnings(notices: list[dict]) -> dict | None:
     """MoneyWiz's own "budgets low / exceeded" verdict, which the server keeps
     off the screen (native.ALWAYS_QUIET). Its object is [low, exceeded]."""
-    found = {"low": [], "exceeded": []}
+    found, names = {"low": [], "exceeded": []}, {}
     for notice in notices:
         lists = notice.get("object")
         if not notice.get("handler", "").endswith(" onBudgetsWarning:") or not isinstance(lists, list):
@@ -88,8 +89,9 @@ def budget_warnings(notices: list[dict]) -> dict | None:
         for key, items in zip(("low", "exceeded"), lists, strict=False):
             for item in items or []:
                 gid = item.get("gid") if isinstance(item, dict) else None
-                row = native.get("Budget", gid, ["name"]) if gid else None
-                entry = {"id": gid, "name": row.get("name") if row else None}
+                if gid and gid not in names:  # a batch hears of the same budgets with every transaction
+                    names[gid] = (native.get("Budget", gid, ["name"]) or {}).get("name")
+                entry = {"id": gid, "name": names.get(gid)}
                 if gid and entry not in found[key]:
                     found[key].append(entry)
     return {k: v for k, v in found.items() if v} or None
@@ -140,6 +142,7 @@ scheduled = Scheduled(native)
 budgets = Budgets(native)
 reports = Reports(native)
 backups = Backups(native)
+batches = Batches(native, backups)
 
 AccountRef = Annotated[str, Field(description="Account id, or its exact name")]
 Amount = Annotated[str, Field(description='Positive decimal string, e.g. "12.50"')]
@@ -387,11 +390,31 @@ def moneywiz_list_transactions(
     limit: int = 50, offset: int = 0,
 ) -> dict:
     """Search transactions, newest first. The date range is [start, end). Accounts and payees are named
-    (moneywiz_get_transaction also gives their ids)."""
+    (moneywiz_get_transaction also gives their ids). To go through more than about 100, use
+    moneywiz_export_transactions instead of paging."""
     found = transactions.list(account=account, start=start, end=end, text=text, kind=kind, category=category,
                               payee=payee, tag=tag, status=status, min_amount=min_amount, max_amount=max_amount,
                               limit=limit, offset=offset)
     return found | {"transactions": [named(x, reconciled=x["reconciled"]) for x in found["transactions"]]}
+
+
+@tool(EXPORT)
+def moneywiz_export_transactions(
+    account: AccountRef | None = None, start: When | None = None, end: When | None = None,
+    text: Annotated[str | None, Field(default=None, description="Matches description, memo or payee")] = None,
+    kind: Annotated[str | None, Field(default=None, description="As in moneywiz_list_transactions")] = None,
+    category: str | None = None, payee: str | None = None, tag: str | None = None,
+    status: Annotated[str | None, Field(default=None, description="pending, cleared or reconciled")] = None,
+    min_amount: str | None = None, max_amount: str | None = None,
+    save_to: Annotated[str | None, Field(default=None, description=(
+        "File or folder to write to; default: a new temporary folder"))] = None,
+) -> dict:
+    """Write all matching transactions, however many, to a JSON file (a list of the rows
+    moneywiz_list_transactions shows, newest first) and return its path, the count and one row as an example.
+    A whole year takes about a second: export once, then filter, match and total the file with a script."""
+    return transactions.export(save_to, lambda x: named(x, reconciled=x["reconciled"]), account=account, start=start,
+                               end=end, text=text, kind=kind, category=category, payee=payee, tag=tag, status=status,
+                               min_amount=min_amount, max_amount=max_amount)
 
 
 @tool(READ)
@@ -539,13 +562,35 @@ def moneywiz_delete_transactions(
     return transactions.delete_many(transaction_ids)
 
 
+@tool(DESTRUCTIVE)
+def moneywiz_apply_transactions(
+    operations: Annotated[list[dict] | None, Field(default=None, description=(
+        'Carried out in order: {"op": "create", "account": ..., "kind": ..., "amount": ..., "date": ..., ...} with the '
+        'fields of moneywiz_create_transaction; {"op": "update", "id": ..., ...} with the fields to change, as in '
+        'moneywiz_update_transaction, or "status"; {"op": "delete", "id": ...}. A create may have a "key" of your '
+        "choice, which a later refund's refund_of can name"))] = None,
+    file: Annotated[str | None, Field(default=None, description=(
+        "Instead of operations: path of a file holding them, as a JSON list or one JSON object per line"))] = None,
+    dry_run: Annotated[bool, Field(description="Only check, and return what would be done")] = False,
+    backup: Annotated[bool, Field(description="Back the ledger up before the first change")] = True,
+    again: Annotated[bool, Field(description="Record operations that were already recorded a second time")] = False,
+) -> dict:
+    """Create, change and delete many transactions in one call; for more than a few, write the operations to a
+    file with a script and pass its path. All are checked first, and one mistake means nothing is written. Try
+    dry_run first: it totals the creates per account and lists new payees and tags and what else a deletion takes
+    along. The same operations sent again never record anything twice: after a timeout, or an answer with
+    complete false, call again with the same arguments to go on."""
+    return batches.apply(operations, file, dry_run=dry_run, backup=backup, again=again)
+
+
 # ---------------------------------------------------------------- D03 catalog
 
 @tool(READ)
 def moneywiz_list_categories(kind: Literal["expense", "income"] | None = None) -> list[dict]:
     """List categories with their full paths and how many transactions are filed directly under each (and,
     when there are any, scheduled transactions and budgets that use it)."""
-    listed = [{k: v for k, v in c.items() if k not in ("icon", "color")} for c in catalog.categories(kind)]
+    listed = [{k: v for k, v in c.items() if k not in ("name", "parent_id", "icon", "color")}  # the path says both
+              for c in catalog.categories(kind)]
     return catalog.with_uses("Category", listed)
 
 

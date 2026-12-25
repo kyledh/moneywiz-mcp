@@ -114,3 +114,26 @@ def test_list_rows_name_accounts_instead_of_repeating_their_ids():
                                                                "transfer_to": "Cash", "other_leg_id": "T2"}
     assert server.named(row | {"reconciled": True}, reconciled=True)["reconciled"] is True
     assert server.named({"account_id": "A1"}) == {"account_id": "A1"}, "an id without a name stays"
+
+
+def test_bulk_tools_pass_their_arguments_on(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(server.batches, "apply", lambda ops, file, **more: seen.update(ops=ops, file=file, **more) or {"done": 1})
+    call("moneywiz_apply_transactions", {"operations": [{"op": "delete", "id": "T1"}], "dry_run": True})
+    assert seen == {"ops": [{"op": "delete", "id": "T1"}], "file": None, "dry_run": True, "backup": True, "again": False}
+    rows = [{"id": "T1", "kind": "expense", "date": "2026-01-02", "account_id": "A1", "account": "Cash", "reconciled": False}]
+    monkeypatch.setattr(server.transactions, "every", lambda **filters: seen.update(filters) or rows)
+    content, _ = call("moneywiz_export_transactions", {"account": "Cash", "save_to": str(tmp_path)})
+    out = json.loads(content[0].text)
+    assert seen["account"] == "Cash" and out["count"] == 1
+    assert json.loads((tmp_path / "transactions.json").read_text()) == [out["example"]] == [
+        {"id": "T1", "kind": "expense", "date": "2026-01-02", "account": "Cash"}], "the rows a list shows"
+
+
+def test_listed_categories_say_their_place_once(monkeypatch):
+    rows = [{"id": "C2", "name": "Coffee", "path": "Food/Coffee", "type": "expense", "parent_id": "C1", "icon": "i",
+             "color": 3, "display_order": 1}]
+    monkeypatch.setattr(server.catalog, "categories", lambda kind=None: rows)
+    monkeypatch.setattr(server.catalog, "with_uses", lambda entity, items: items)
+    content, _ = call("moneywiz_list_categories", {})
+    assert json.loads(content[0].text) == [{"id": "C2", "path": "Food/Coffee", "type": "expense", "display_order": 1}]

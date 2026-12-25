@@ -1,7 +1,11 @@
 """D02 transactions: expenses, income, transfers, refunds and their state."""
 from __future__ import annotations
 
+import json
+import os
 import re
+import tempfile
+from collections import Counter
 from datetime import timedelta
 from decimal import Decimal
 
@@ -245,10 +249,53 @@ class Transactions:
 
     # ------------------------------------------------------------ reads
 
-    def list(self, *, account: str | None = None, start: str | None = None, end: str | None = None,
-             text: str | None = None, kind: str | None = None, category: str | None = None,
-             payee: str | None = None, tag: str | None = None, status: str | None = None,
-             min_amount=None, max_amount=None, limit: int = 50, offset: int = 0) -> dict:
+    def list(self, *, limit: int = 50, offset: int = 0, **filters) -> dict:
+        found = self._page(*self._filter(**filters), max(1, min(int(limit), 500)), offset)
+        items, total = found["items"], found.get("total") or 0
+        return {"total": found.get("total"), "offset": offset, "count": len(items),
+                "next_offset": offset + len(items) if offset + len(items) < total else None,
+                "transactions": items}
+
+    def every(self, **filters) -> list[dict]:
+        """All transactions the filters of list() match. Read in pages, so MoneyWiz stays
+        responsive; read again if the ledger changed in between."""
+        entity, where = self._filter(**filters)
+        for _ in range(3):
+            page = self._page(entity, where, 500, 0)
+            items = page["items"]
+            while page["items"] and len(items) < (page.get("total") or 0):
+                page = self._page(entity, where, 500, len(items))
+                items = items + page["items"]
+            if len(items) == (page.get("total") or 0) == len({x["id"] for x in items}):
+                return items
+        raise MoneyWizError("The ledger kept changing while it was read; retry in a moment")
+
+    def export(self, save_to: str | None = None, shape=lambda item: item, **filters) -> dict:
+        """Write every match to a file: a JSON list, newest first, one transaction per line."""
+        items = [shape(x) for x in self.every(**filters)]
+        target = os.path.expanduser(save_to) if save_to else tempfile.mkdtemp(prefix="moneywiz-transactions-")
+        if os.path.isdir(target):
+            target = os.path.join(target, "transactions.json")
+        try:
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write("[\n" + ",\n".join(json.dumps(x, ensure_ascii=False) for x in items) + "\n]\n")
+        except OSError as exc:
+            raise MoneyWizError(f"Cannot write {target}: {exc.strerror}") from None
+        kinds = Counter(x["kind"] for x in items)
+        return {"saved_to": target, "count": len(items), "kinds": dict(kinds.most_common())} | (
+            {"newest": items[0]["date"], "oldest": items[-1]["date"], "example": items[0]} if items else {})
+
+    def _page(self, entity: str, where: list, limit: int, offset: int) -> dict:
+        # The id settles the order within one date, so pages neither repeat nor skip a row.
+        result = self.n.query(entity, where=where, fields=FIELDS, sort=[["date", False], ["GID", True]],
+                              limit=limit, offset=offset, count=True)
+        return result | {"items": self._with_exchanges([view(r) for r in result["items"]])}
+
+    def _filter(self, *, account: str | None = None, start: str | None = None, end: str | None = None,
+                text: str | None = None, kind: str | None = None, category: str | None = None,
+                payee: str | None = None, tag: str | None = None, status: str | None = None,
+                min_amount=None, max_amount=None) -> tuple[str, list]:
+        """The entity and conditions for a set of filters."""
         entity = "Transaction"
         if kind:
             entity = KIND_ENTITY.get(kind)
@@ -291,13 +338,7 @@ class Transactions:
             where.append(["amount", "ge", n(float(amount(min_amount, field="min_amount")))])
         if max_amount is not None:
             where.append(["amount", "le", n(float(amount(max_amount, field="max_amount")))])
-        limit = max(1, min(int(limit), 500))
-        result = self.n.query(entity, where=where, fields=FIELDS, sort=[["date", False]],
-                              limit=limit, offset=offset, count=True)
-        items = self._with_exchanges([view(r) for r in result["items"]])
-        return {"total": result.get("total"), "offset": offset, "count": len(items),
-                "next_offset": offset + len(items) if offset + len(items) < (result.get("total") or 0) else None,
-                "transactions": items}
+        return entity, where
 
     def get(self, transaction_id: str) -> dict:
         row = self.n.get("Transaction", transaction_id, FIELDS)
@@ -670,8 +711,6 @@ class Transactions:
         """Attach a receipt (image or PDF) as MoneyWiz does: it copies the file into its
         images folder, sizes it per its receipt setting and syncs it through iCloud."""
         import base64
-        import os
-        import re
         self._row(transaction_id)
         path = os.path.expanduser(file_path or "")
         if not os.path.isfile(path):
@@ -690,8 +729,6 @@ class Transactions:
 
     def get_attachment(self, transaction_id: str, index: int = 0, save_to: str | None = None) -> dict:
         import base64
-        import os
-        import tempfile
         self._row(transaction_id)
         found = self.n.attachment(transaction_id, int(index))
         if not found.get("local"):

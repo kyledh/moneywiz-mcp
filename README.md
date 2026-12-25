@@ -116,14 +116,14 @@ A ledger behind a passcode still has to be unlocked by hand.
 
 ## Tools
 
-69 tools, all prefixed `moneywiz_`:
+71 tools, all prefixed `moneywiz_`:
 
 | Area | Tools |
 | --- | --- |
 | Status, backup | `status`, `backup` |
 | Accounts | `list_accounts`, `get_account`, `create_account`, `update_account`, `archive_account`, `delete_account`, `move_account` |
 | Groups, display order | `list_groups`, `create_group`, `update_group`, `delete_group` (of accounts, budgets or reports); `reorder` (categories, budgets, reports, groups) |
-| Transactions | `list_transactions`, `get_transaction`, `create_transaction`, `update_transaction`, `set_transaction_status`, `delete_transactions`, `convert_to_refund`, `adjust_balance`, `create_split_transaction`, `add_attachment`, `get_attachment`, `remove_attachment` |
+| Transactions | `list_transactions`, `export_transactions`, `get_transaction`, `apply_transactions` (many at once), `create_transaction`, `update_transaction`, `set_transaction_status`, `delete_transactions`, `convert_to_refund`, `adjust_balance`, `create_split_transaction`, `add_attachment`, `get_attachment`, `remove_attachment` |
 | Categories, payees, tags | `list_categories`, `list_payees`, `list_tags`, `create_category`, `update_category`, `create_catalog_object`, `rename_catalog_object`, `delete_catalog_object`, `merge_catalog_objects` |
 | Currencies | `currency_settings`, `net_worth`, `set_default_currency`, `get_exchange_rate`, `set_exchange_rate`, `set_display_currencies` |
 | Investments | `list_holdings`, `trade`, `update_trade`, `split_holding`, `exchange_currency`, `update_exchange`, `create_holding`, `update_holding`, `delete_holding` |
@@ -219,9 +219,11 @@ balances and groups only.
   from income" does: same account, amount, date, payee, notes, attachments
   and state, the expense's categories in proportion, both sets of tags. The
   income is deleted.
-* **Several transactions at once**: `set_transactions_status` and
+* **Several transactions at once**: `set_transaction_status` and
   `delete_transactions` work on a list of ids, as a selection in MoneyWiz's
   transaction list does (reconciling and deleting are one MoneyWiz call each).
+* **Many transactions** are read with `export_transactions` and written with
+  `apply_transactions`; see [Working in bulk](#working-in-bulk).
 * **Several accounts** (`create_split_transaction`): one purchase, income or
   refund paid from several accounts becomes one ordinary transaction per
   account, as in MoneyWiz's editor with several accounts selected; the
@@ -281,6 +283,53 @@ balances and groups only.
 * Read balances from accounts. Never sum transaction rows: they include
   pending and void entries and both legs of each transfer.
 
+### Working in bulk
+
+A client that pages through a year of transactions, or records a statement one
+call at a time, spends most of its time and tokens on the calls themselves.
+Two tools go through files instead:
+
+* `export_transactions` takes the filters of `list_transactions`, without a
+  limit, and writes the rows to a JSON file, one per line. The answer is the
+  path, the counts and one row as an example. 1,400 transactions take about a
+  second.
+* `apply_transactions` takes a list of operations, in the call or in a file (a
+  JSON list, or one object per line):
+
+  ```json
+  {"op": "create", "account": "Card", "kind": "expense", "amount": "20.50", "date": "2026-12-01", "categories": "Food/Coffee", "key": "coffee"}
+  {"op": "create", "account": "Card", "kind": "refund", "amount": "5", "date": "2026-12-02", "refund_of": "coffee"}
+  {"op": "update", "id": "…", "amount": "12.00", "status": "reconciled"}
+  {"op": "delete", "id": "…"}
+  ```
+
+  A create takes the fields of `create_transaction`, an update those of
+  `update_transaction` and `status`. A create's `key` stands for its id in a
+  later refund.
+
+`apply_transactions` checks every operation before it writes the first one, and
+one mistake means nothing is written. `dry_run` stops there and tells what
+would be done: the creates totalled per account, payees and tags that do not
+exist yet, and what else a deletion takes along. Then it makes a backup
+(`backup: false` skips it) and carries the operations out in order; each is
+saved on its own, at about 6 to 8 creates or updates a second.
+
+A log of each batch in `~/Library/Application Support/moneywiz-mcp/batches`
+keeps a transaction from being recorded twice:
+
+* The same operations sent again, after a timeout say, go on where the log
+  ends; once all are done, the answer is the same as the first time. A run
+  stops by itself after 200 seconds, before clients give the call up, and is
+  continued the same way.
+* If an operation fails, the batch stops there. The answer names it and a file
+  with the operations that are left, to correct and apply.
+* If MoneyWiz quits, or the server is stopped, during an operation, nobody
+  knows whether it was recorded. The batch does not go on until that has been
+  looked up in the ledger.
+* An operation that another batch recorded in the last seven days is refused,
+  so a corrected copy of a half-done batch cannot repeat its first half.
+  `again: true` records it a second time on purpose.
+
 ## Safety
 
 * The server checks only what it needs to build a valid call (a parseable
@@ -314,8 +363,9 @@ balances and groups only.
   it, or a deleted payee or tag, stay and lose that link. The result lists what
   referenced it. Deleting a holding keeps its trades unless `delete_trades` is
   set. Merging is usually the better choice.
-* Each call saves on its own, like an edit in the app; several calls are not
-  one transaction. Before many changes at once, `backup` makes a backup as
+* Each call saves on its own, like an edit in the app; several calls, or the
+  operations of one `apply_transactions`, are not one transaction. Before many
+  changes at once, `backup` makes a backup as
   MoneyWiz's automatic backups do, into MoneyWiz's backups folder; restoring
   one is done in MoneyWiz (Settings > Backup). An iCloud ledger's backup holds
   its database, not the receipt files.

@@ -197,8 +197,10 @@ class Native:
                 if getattr(exc, "kind", None) != "UnsavedChanges":
                     raise
                 if time.monotonic() >= deadline:
-                    raise MoneyWizError(f"{exc}, still pending after {UNSAVED_WAIT:g}s; "
-                                        "finish or cancel it in MoneyWiz, then retry") from None
+                    error = MoneyWizError(f"{exc}, still pending after {UNSAVED_WAIT:g}s; "
+                                          "finish or cancel it in MoneyWiz, then retry")
+                    error.kind = exc.kind
+                    raise error from None
             time.sleep(0.2)
 
     # ---------------------------------------------------------------- api
